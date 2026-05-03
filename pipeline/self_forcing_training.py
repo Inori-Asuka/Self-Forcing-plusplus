@@ -16,6 +16,8 @@ class SelfForcingTrainingPipeline:
                  last_step_only: bool = False,
                  num_max_frames: int = 21,
                  context_noise: int = 0,
+                 teacher_window_frames: int = 21,
+                 rolling_kv_frames: Optional[int] = None,
                  **kwargs):
         super().__init__()
         self.scheduler = scheduler
@@ -36,7 +38,11 @@ class SelfForcingTrainingPipeline:
         self.independent_first_frame = independent_first_frame
         self.same_step_across_blocks = same_step_across_blocks
         self.last_step_only = last_step_only
-        self.kv_cache_size = num_max_frames * self.frame_seq_length
+        self.teacher_window_frames = teacher_window_frames
+        self.rolling_kv_frames = rolling_kv_frames
+
+        kv_cache_frames = rolling_kv_frames if rolling_kv_frames is not None else num_max_frames
+        self.kv_cache_size = kv_cache_frames * self.frame_seq_length
 
     def generate_and_sync_list(self, num_blocks, num_denoising_steps, device):
         rank = dist.get_rank() if dist.is_initialized() else 0
@@ -54,7 +60,8 @@ class SelfForcingTrainingPipeline:
         else:
             indices = torch.empty(num_blocks, dtype=torch.long, device=device)
 
-        dist.broadcast(indices, src=0)  # Broadcast the random indices to all ranks
+        if dist.is_initialized():
+            dist.broadcast(indices, src=0)  # Broadcast the random indices to all ranks
         return indices.tolist()
 
     def inference_with_trajectory(
@@ -62,9 +69,17 @@ class SelfForcingTrainingPipeline:
             noise: torch.Tensor,
             initial_latent: Optional[torch.Tensor] = None,
             return_sim_step: bool = False,
+            window_start_frame: int = 0,
+            window_frames: int = 21,
+            return_window_only: bool = False,
             **conditional_dict
     ) -> torch.Tensor:
         batch_size, num_frames, num_channels, height, width = noise.shape
+        if return_window_only:
+            assert initial_latent is None, "Window-only Self-Forcing++ rollout currently supports T2V only"
+            assert window_start_frame % self.num_frame_per_block == 0
+            assert window_frames % self.num_frame_per_block == 0
+
         if not self.independent_first_frame or (self.independent_first_frame and initial_latent is not None):
             # If the first frame is independent and the first frame is provided, then the number of frames in the
             # noise should still be a multiple of num_frame_per_block
@@ -76,11 +91,18 @@ class SelfForcingTrainingPipeline:
             num_blocks = (num_frames - 1) // self.num_frame_per_block
         num_input_frames = initial_latent.shape[1] if initial_latent is not None else 0
         num_output_frames = num_frames + num_input_frames  # add the initial latent frames
-        output = torch.zeros(
-            [batch_size, num_output_frames, num_channels, height, width],
-            device=noise.device,
-            dtype=noise.dtype
-        )
+        window_end_frame = window_start_frame + window_frames
+        if return_window_only:
+            assert 0 <= window_start_frame < window_end_frame <= num_output_frames
+            output = None
+            window_chunks = []
+        else:
+            output = torch.zeros(
+                [batch_size, num_output_frames, num_channels, height, width],
+                device=noise.device,
+                dtype=noise.dtype
+            )
+            window_chunks = None
 
         # Step 1: Initialize KV cache to all zeros
         self._initialize_kv_cache(
@@ -138,6 +160,15 @@ class SelfForcingTrainingPipeline:
 
         # for block_index in range(num_blocks):
         for block_index, current_num_frames in enumerate(all_num_frames):
+            block_start_frame = current_start_frame
+            block_end_frame = current_start_frame + current_num_frames
+            if return_window_only:
+                overlaps_window = block_start_frame < window_end_frame and block_end_frame > window_start_frame
+                in_window = block_start_frame >= window_start_frame and block_end_frame <= window_end_frame
+                assert not overlaps_window or in_window, "Self-Forcing++ window must be chunk-aligned"
+            else:
+                in_window = current_start_frame >= start_gradient_frame_index
+
             noisy_input = noise[
                 :, current_start_frame - num_input_frames:current_start_frame + current_num_frames - num_input_frames]
 
@@ -172,7 +203,7 @@ class SelfForcingTrainingPipeline:
                 else:
                     # for getting real output
                     # with torch.set_grad_enabled(current_start_frame >= start_gradient_frame_index):
-                    if current_start_frame < start_gradient_frame_index:
+                    if not in_window:
                         with torch.no_grad():
                             _, denoised_pred = self.generator(
                                 noisy_image_or_video=noisy_input,
@@ -183,31 +214,39 @@ class SelfForcingTrainingPipeline:
                                 current_start=current_start_frame * self.frame_seq_length
                             )
                     else:
+                        # Snapshot the rolling cache for the grad-enabled forward.
+                        # Checkpoint backward recomputes this forward after the main
+                        # cache has advanced, so it needs a stable cache object.
+                        grad_kv_cache = self._clone_kv_cache(self.kv_cache1)
                         _, denoised_pred = self.generator(
                             noisy_image_or_video=noisy_input,
                             conditional_dict=conditional_dict,
                             timestep=timestep,
-                            kv_cache=self.kv_cache1,
+                            kv_cache=grad_kv_cache,
                             crossattn_cache=self.crossattn_cache,
                             current_start=current_start_frame * self.frame_seq_length
                         )
                     break
 
             # Step 3.2: record the model's output
-            output[:, current_start_frame:current_start_frame + current_num_frames] = denoised_pred
+            if return_window_only:
+                if in_window:
+                    window_chunks.append(denoised_pred)
+            else:
+                output[:, current_start_frame:current_start_frame + current_num_frames] = denoised_pred
 
             # Step 3.3: rerun with timestep zero to update the cache
             context_timestep = torch.ones_like(timestep) * self.context_noise
             # add context noise
-            denoised_pred = self.scheduler.add_noise(
-                denoised_pred.flatten(0, 1),
-                torch.randn_like(denoised_pred.flatten(0, 1)),
-                context_timestep * torch.ones(
-                    [batch_size * current_num_frames], device=noise.device, dtype=torch.long)
-            ).unflatten(0, denoised_pred.shape[:2])
             with torch.no_grad():
+                cache_input = self.scheduler.add_noise(
+                    denoised_pred.flatten(0, 1),
+                    torch.randn_like(denoised_pred.flatten(0, 1)),
+                    context_timestep * torch.ones(
+                        [batch_size * current_num_frames], device=noise.device, dtype=torch.long)
+                ).unflatten(0, denoised_pred.shape[:2])
                 self.generator(
-                    noisy_image_or_video=denoised_pred,
+                    noisy_image_or_video=cache_input,
                     conditional_dict=conditional_dict,
                     timestep=context_timestep,
                     kv_cache=self.kv_cache1,
@@ -232,9 +271,29 @@ class SelfForcingTrainingPipeline:
                 (self.scheduler.timesteps.cuda() - self.denoising_step_list[exit_flags[0]].cuda()).abs(), dim=0).item()
 
         if return_sim_step:
+            if return_window_only:
+                window = torch.cat(window_chunks, dim=1)
+                assert window.shape[1] == window_frames
+                return window, denoised_timestep_from, denoised_timestep_to, exit_flags[0] + 1
             return output, denoised_timestep_from, denoised_timestep_to, exit_flags[0] + 1
 
+        if return_window_only:
+            window = torch.cat(window_chunks, dim=1)
+            assert window.shape[1] == window_frames
+            return window, denoised_timestep_from, denoised_timestep_to
+
         return output, denoised_timestep_from, denoised_timestep_to
+
+    def _clone_kv_cache(self, kv_cache):
+        return [
+            {
+                "k": item["k"].clone(),
+                "v": item["v"].clone(),
+                "global_end_index": item["global_end_index"].clone(),
+                "local_end_index": item["local_end_index"].clone(),
+            }
+            for item in kv_cache
+        ]
 
     def _initialize_kv_cache(self, batch_size, dtype, device):
         """

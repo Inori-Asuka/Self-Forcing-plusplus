@@ -100,6 +100,46 @@ class SelfForcingModel(BaseModel):
         super().__init__(args, device)
         self.denoising_loss_func = get_denoising_loss(args.denoising_loss_type)()
 
+    def _sample_chunk_aligned_window(
+        self,
+        total_frames: int,
+        window_frames: int
+    ) -> Tuple[int, int, int]:
+        # TODO：注释该函数
+        # TODO：简化assert
+        num_frame_per_block = self.num_frame_per_block
+        assert total_frames % num_frame_per_block == 0, (
+            f"num_training_frames={total_frames} must be divisible by "
+            f"num_frame_per_block={num_frame_per_block}"
+        )
+        assert window_frames % num_frame_per_block == 0, (
+            f"teacher_window_frames={window_frames} must be divisible by "
+            f"num_frame_per_block={num_frame_per_block}"
+        )
+
+        total_chunks = total_frames // num_frame_per_block
+        window_chunks = window_frames // num_frame_per_block
+        max_start_chunk = total_chunks - window_chunks
+        assert max_start_chunk >= 0, (
+            f"teacher_window_frames={window_frames} cannot exceed "
+            f"num_training_frames={total_frames}"
+        )
+
+        start_chunk = torch.randint(
+            low=0,
+            high=max_start_chunk + 1,
+            size=(1,),
+            device=self.device,
+            dtype=torch.long
+        )
+        if dist.is_initialized():
+            dist.broadcast(start_chunk, src=0)
+
+        start_chunk = int(start_chunk.item())
+        start_frame = start_chunk * num_frame_per_block
+        end_frame = start_frame + window_frames
+        return start_frame, end_frame, start_chunk
+
     def _run_generator(
         self,
         image_or_video_shape,
@@ -121,8 +161,41 @@ class SelfForcingModel(BaseModel):
         """
         # Step 1: Sample noise and backward simulate the generator's input
         assert getattr(self.args, "backward_simulation", True), "Backward simulation needs to be enabled"
+        conditional_dict = dict(conditional_dict)
         if initial_latent is not None:
             conditional_dict["initial_latent"] = initial_latent
+
+        # TODO：注释这部分做的修改
+        if getattr(self.args, "self_forcing_pp", False):
+            assert not self.args.i2v, "Self-Forcing++ training is currently implemented for T2V only"
+            assert initial_latent is None, "Self-Forcing++ T2V training does not use initial_latent"
+
+            num_training_frames = int(getattr(self.args, "num_training_frames", 21))
+            teacher_window_frames = int(getattr(self.args, "teacher_window_frames", 21))
+            window_start, window_end, _ = self._sample_chunk_aligned_window(
+                total_frames=num_training_frames,
+                window_frames=teacher_window_frames
+            )
+
+            skip_suffix = bool(getattr(self.args, "skip_suffix_after_window", True))
+            rollout_frames = window_end if skip_suffix else num_training_frames
+
+            noise_shape = image_or_video_shape.copy()
+            noise_shape[1] = rollout_frames
+            pred_window, denoised_timestep_from, denoised_timestep_to = self._consistency_backward_simulation(
+                noise=torch.randn(noise_shape, device=self.device, dtype=self.dtype),
+                window_start_frame=window_start,
+                window_frames=teacher_window_frames,
+                return_window_only=True,
+                **conditional_dict,
+            )
+
+            assert pred_window.shape[1] == teacher_window_frames, (
+                f"Expected sampled window length {teacher_window_frames}, "
+                f"got {pred_window.shape[1]}"
+            )
+            return pred_window.to(self.dtype), None, denoised_timestep_from, denoised_timestep_to
+
         if self.args.i2v:
             noise_shape = [image_or_video_shape[0], image_or_video_shape[1] - 1, *image_or_video_shape[2:]]
         else:
@@ -137,7 +210,8 @@ class SelfForcingModel(BaseModel):
         max_num_blocks = max_num_frames // self.num_frame_per_block
         min_num_blocks = min_num_frames // self.num_frame_per_block
         num_generated_blocks = torch.randint(min_num_blocks, max_num_blocks + 1, (1,), device=self.device)
-        dist.broadcast(num_generated_blocks, src=0)
+        if dist.is_initialized():
+            dist.broadcast(num_generated_blocks, src=0)
         num_generated_blocks = num_generated_blocks.item()
         num_generated_frames = num_generated_blocks * self.num_frame_per_block
         if self.args.independent_first_frame and initial_latent is None:
@@ -182,6 +256,9 @@ class SelfForcingModel(BaseModel):
     def _consistency_backward_simulation(
         self,
         noise: torch.Tensor,
+        window_start_frame: int = 0,
+        window_frames: int = 21,
+        return_window_only: bool = False,
         **conditional_dict: dict
     ) -> torch.Tensor:
         """
@@ -200,7 +277,11 @@ class SelfForcingModel(BaseModel):
             self._initialize_inference_pipeline()
 
         return self.inference_pipeline.inference_with_trajectory(
-            noise=noise, **conditional_dict
+            noise=noise,
+            window_start_frame=window_start_frame,
+            window_frames=window_frames,
+            return_window_only=return_window_only,
+            **conditional_dict
         )
 
     def _initialize_inference_pipeline(self):
@@ -218,5 +299,7 @@ class SelfForcingModel(BaseModel):
             same_step_across_blocks=self.args.same_step_across_blocks,
             last_step_only=self.args.last_step_only,
             num_max_frames=self.num_training_frames,
-            context_noise=self.args.context_noise
+            context_noise=self.args.context_noise,
+            teacher_window_frames=getattr(self.args, "teacher_window_frames", 21),
+            rolling_kv_frames=getattr(self.args, "rolling_kv_frames", None)
         )

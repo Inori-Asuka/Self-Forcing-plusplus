@@ -1,7 +1,7 @@
 import gc
 import logging
 
-from utils.dataset import ShardingLMDBDataset, cycle
+from utils.dataset import ODERegressionLMDBDataset, ShardingLMDBDataset, cycle
 from utils.dataset import TextDataset
 from utils.distributed import EMA_FSDP, fsdp_wrap, fsdp_state_dict, launch_distributed_job
 from utils.misc import (
@@ -120,8 +120,14 @@ class Trainer:
         )
 
         # Step 3: Initialize the dataloader
-        if self.config.i2v:
-            dataset = ShardingLMDBDataset(config.data_path, max_pair=int(1e8))
+        self.backward_simulation = getattr(config, "backward_simulation", True)
+        if not self.backward_simulation:
+            dataset = ODERegressionLMDBDataset(config.data_path, max_pair=int(1e8))
+        elif self.config.i2v:
+            if os.path.exists(os.path.join(config.data_path, "data.mdb")):
+                dataset = ODERegressionLMDBDataset(config.data_path, max_pair=int(1e8))
+            else:
+                dataset = ShardingLMDBDataset(config.data_path, max_pair=int(1e8))
         else:
             dataset = TextDataset(config.data_path)
         sampler = torch.utils.data.distributed.DistributedSampler(
@@ -214,10 +220,10 @@ class Trainer:
 
         # Step 1: Get the next batch of text prompts
         text_prompts = batch["prompts"]
-        if self.config.i2v:
-            clean_latent = None
-            image_latent = batch["ode_latent"][:, -1][:, 0:1, ].to(
+        if "ode_latent" in batch:
+            clean_latent = batch["ode_latent"][:, -1].to(
                 device=self.device, dtype=self.dtype)
+            image_latent = clean_latent[:, 0:1, ] if self.config.i2v else None
         else:
             clean_latent = None
             image_latent = None
