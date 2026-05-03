@@ -620,8 +620,18 @@ class WanModel(ModelMixin, ConfigMixin):
 
         self.gradient_checkpointing = False
 
-    def _set_gradient_checkpointing(self, module, value=False):
+    # 修复diffuser兼容问题
+    def _set_gradient_checkpointing(
+        self,
+        module=None,
+        value=False,
+        enable=None,
+        gradient_checkpointing_func=None,
+    ):
+        if enable is not None:
+            value = enable
         self.gradient_checkpointing = value
+
 
     def forward(
         self,

@@ -2,7 +2,7 @@ generator_ckpt: checkpoints/ode_init.pt
 generator_fsdp_wrap_strategy: size
 real_score_fsdp_wrap_strategy: size
 fake_score_fsdp_wrap_strategy: size
-real_name: Wan2.1-T2V-14B
+real_name: Wan2.1-T2V-1.3B
 text_encoder_fsdp_wrap_strategy: size
 denoising_step_list:
 - 1000
@@ -17,10 +17,10 @@ guidance_scale: 3.0
 denoising_loss_type: flow
 mixed_precision: true
 seed: 0
-wandb_host: WANDB_HOST
-wandb_key: WANDB_KEY
-wandb_entity: WANDB_ENTITY
-wandb_project: WANDB_PROJECT
+wandb_host: https://api.wandb.ai
+wandb_key: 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
+wandb_entity: asukainori52-xi-an-jiaotong-university-
+wandb_project: self-forcing
 sharding_strategy: hybrid_full
 lr: 2.0e-06
 lr_critic: 4.0e-07
